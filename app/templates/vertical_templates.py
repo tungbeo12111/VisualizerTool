@@ -240,7 +240,7 @@ class TikTokBottomBarsVerticalTemplate(VisualizerTemplate):
             bx = int(start_x + i * step)
             col = tuple(int(c) for c in lut[i])
             bd.rounded_rectangle((bx, base_y - bh, bx + bar_w, base_y), radius=max(2, bar_w // 3), fill=(*col, 240))
-            bd.rectangle((bx, base_y + 3, bx + bar_w, base_y + int(bh * 0.30)), fill=(*col, 65))
+            bd.rectangle((bx, base_y + 3, bx + bar_w, base_y + max(3, int(bh * 0.30))), fill=(*col, 65))
 
         glow = bar_ov.filter(ImageFilter.GaussianBlur(radius=max(4, w // 200)))
         canvas.alpha_composite(glow, (0, 0))

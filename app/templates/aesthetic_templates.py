@@ -156,7 +156,7 @@ class SynthwaveRetroSunTemplate(VisualizerTemplate):
             col = tuple(int(c) for c in lut[i])
             gd.rectangle((bx, horizon_y - bh, bx + bar_w, horizon_y), fill=(*col, 235))
             # Reflection below horizon
-            gd.rectangle((bx, horizon_y + 2, bx + bar_w, horizon_y + int(bh * 0.38)), fill=(*col, 72))
+            gd.rectangle((bx, horizon_y + 2, bx + bar_w, horizon_y + max(2, int(bh * 0.38))), fill=(*col, 72))
 
         glow = grid_ov.filter(ImageFilter.GaussianBlur(radius=max(3, w // 360)))
         canvas.alpha_composite(glow, (0, 0))
