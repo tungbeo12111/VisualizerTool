@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# Runtime / downloaded resources
+bin/
+models/
+output/
+*.mp4
+*.onnx
+
+# Fonts are downloaded by the app (core:fonts-art); do not commit system fonts
+assets/fonts/*.ttf
+assets/fonts/*.otf
+
+# OS / editor
+Thumbs.db
+desktop.ini
+.DS_Store
+.vscode/
+.idea/
