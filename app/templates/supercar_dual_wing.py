@@ -12,13 +12,13 @@ from app.templates.base_template import (
     VisualizerTemplate,
     draw_bokeh_particles,
     draw_dual_wing_spectrum,
-    draw_karaoke_block_4lines,
     ease_in_out_cubic,
     find_active_block,
     make_blurred_background,
     make_glowing_title_stamp,
     make_square_album_card,
 )
+from app.templates.text_effects import TextStyleConfig, render_styled_lyrics_block
 
 
 class SupercarDualWingTemplate(VisualizerTemplate):
@@ -40,6 +40,7 @@ class SupercarDualWingTemplate(VisualizerTemplate):
         lyrics: LyricsDocument,
         spectrum: AudioSpectrumData,
         theme: ThemePalette,
+        text_style: TextStyleConfig | None = None,
     ) -> dict[str, Any]:
         bg = make_blurred_background(cover_image, width, height, darken=0.44).convert("RGBA")
         card_size = int(height * 0.54)
@@ -82,6 +83,7 @@ class SupercarDualWingTemplate(VisualizerTemplate):
             "right_max_w": right_max_w,
             "title_stamp": title_stamp,
             "lyrics_y_offset": lyrics_y_offset,
+            "text_style": text_style or TextStyleConfig(),
         }
 
     def render_frame(
@@ -151,17 +153,19 @@ class SupercarDualWingTemplate(VisualizerTemplate):
             active_blk, has_more = find_active_block(lyrics, time_sec)
             if active_blk is not None:
                 lyrics_top = panel_top + ctx["lyrics_y_offset"] + int(h * 0.018)
-                draw_karaoke_block_4lines(
+                render_styled_lyrics_block(
                     canvas,
                     block=active_blk,
                     has_more=has_more,
                     time_sec=time_sec,
-                    x_left=right_x,
-                    y_top=lyrics_top,
-                    max_width=ctx["right_max_w"],
-                    preferred_font_size=max(16, int(h * 0.027)),
-                    line_gap=max(24, int(h * 0.048)),
-                    center_align=False,
+                    bass_val=bass,
+                    default_x_left=right_x,
+                    default_y_top=lyrics_top,
+                    default_max_width=ctx["right_max_w"],
+                    base_preferred_font_size=max(16, int(h * 0.027)),
+                    base_line_gap=max(24, int(h * 0.048)),
+                    default_center_align=False,
+                    style=ctx.get("text_style"),
                 )
 
         return canvas.convert("RGB")

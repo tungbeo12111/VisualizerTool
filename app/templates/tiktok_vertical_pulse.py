@@ -12,12 +12,12 @@ from app.templates.base_template import (
     VisualizerTemplate,
     draw_bokeh_particles,
     draw_dual_wing_spectrum,
-    draw_karaoke_block_4lines,
     find_active_block,
     make_blurred_background,
     make_glowing_title_stamp,
     make_square_album_card,
 )
+from app.templates.text_effects import TextStyleConfig, render_styled_lyrics_block
 
 
 class TikTokVerticalPulseTemplate(VisualizerTemplate):
@@ -39,6 +39,7 @@ class TikTokVerticalPulseTemplate(VisualizerTemplate):
         lyrics: LyricsDocument,
         spectrum: AudioSpectrumData,
         theme: ThemePalette,
+        text_style: TextStyleConfig | None = None,
     ) -> dict[str, Any]:
         bg = make_blurred_background(cover_image, width, height, darken=0.48).convert("RGBA")
         card_size = int(width * 0.56)
@@ -77,6 +78,7 @@ class TikTokVerticalPulseTemplate(VisualizerTemplate):
             "lyrics": lyrics,
             "spectrum": spectrum,
             "theme": theme,
+            "text_style": text_style or TextStyleConfig(),
         }
 
     def render_frame(
@@ -122,17 +124,19 @@ class TikTokVerticalPulseTemplate(VisualizerTemplate):
         if not lyrics.is_instrumental:
             active_blk, has_more = find_active_block(lyrics, time_sec)
             if active_blk is not None:
-                draw_karaoke_block_4lines(
+                render_styled_lyrics_block(
                     canvas,
                     block=active_blk,
                     has_more=has_more,
                     time_sec=time_sec,
-                    x_left=safe_x,
-                    y_top=card_top + card_size + int(h * 0.055),
-                    max_width=ctx["safe_w"],
-                    preferred_font_size=max(18, int(w * 0.038)),
-                    line_gap=max(28, int(h * 0.036)),
-                    center_align=True,
+                    bass_val=bass,
+                    default_x_left=safe_x,
+                    default_y_top=card_top + card_size + int(h * 0.055),
+                    default_max_width=ctx["safe_w"],
+                    base_preferred_font_size=max(18, int(w * 0.038)),
+                    base_line_gap=max(28, int(h * 0.036)),
+                    default_center_align=True,
+                    style=ctx.get("text_style"),
                 )
 
         return canvas.convert("RGB")

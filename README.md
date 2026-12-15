@@ -4,7 +4,10 @@
 
 ## Tính năng nổi bật
 
-- **Luồng 2 bước tối giản:** Thả file nhạc (`.mp3`, `.wav`, `.m4a`, `.flac`) + Chọn Mẫu video (`Supercar Dual-Wing 16:9`, `TikTok/Shorts 9:16`, `Vinyl Circular 360° 16:9`) → Tự trích ảnh bìa nhúng ID3 (hoặc tự sinh Artwork theo mẫu), tự phân tích tên bài/ca sĩ và xuất `.mp4`.
+- **Luồng 2 bước tối giản:** Thả file nhạc (`.mp3`, `.wav`, `.m4a`, `.flac`) + Chọn Mẫu video → Tự trích ảnh bìa nhúng ID3 (hoặc tự sinh Artwork theo mẫu), tự phân tích tên bài/ca sĩ và xuất `.mp4`.
+- **20 mẫu sóng nhạc** (17 mẫu 16:9 + 3 mẫu dọc 9:16): Supercar Sóng Đôi, Đĩa Than 360°, phong cách Trap Nation / NCS / Monstercat / Bass Nation / Electro House, bộ lấy cảm hứng Trapcode (Sound Keys, Form, Shine, Starglow, Particular), Synthwave 80s, Lofi Cassette, Ballad Điện Ảnh, Tối Giản HUD, Cánh Cung Halo, cùng các bản TikTok / Reels / Shorts.
+- **Bước 3: Hiệu ứng chữ karaoke:** 5 hiệu ứng (Quét sáng Karaoke, Bật sáng từng từ, Hộp Pill, Sóng chữ 3D, Gõ chữ phát sáng), chỉnh cỡ chữ, màu chữ sáng/mờ, 6 vị trí đặt chữ + dịch X/Y, hoặc kéo chuột trực tiếp trên khung xem trước.
+- **3 bảng màu sóng:** Cam Vàng Cầu Vồng, Tím Hồng Cyberpunk, Vàng Hoàng Kim & Ngọc Lục Bảo.
 - **Tối ưu công năng theo từng loại thiết bị (`Device Profiler`):**
   - **NVIDIA GPU (GTX 16xx, RTX 20/30/40/50-series kể cả Blackwell RTX 5060):** Gói `accel:nvidia-cuda128` + xuất phần cứng `h264_nvenc`.
   - **AMD Radeon / Intel Arc / Intel Iris Xe:** Gói `accel:directml-vulkan` + xuất phần cứng `h264_amf` / `h264_qsv`.

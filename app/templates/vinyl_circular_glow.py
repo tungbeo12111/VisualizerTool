@@ -14,11 +14,11 @@ from app.templates.base_template import (
     VisualizerTemplate,
     build_gradient_lut,
     draw_bokeh_particles,
-    draw_karaoke_block_4lines,
     find_active_block,
     make_blurred_background,
     make_glowing_title_stamp,
 )
+from app.templates.text_effects import TextStyleConfig, render_styled_lyrics_block
 
 
 def _make_vinyl_disc(cover_img: Image.Image, diameter: int) -> Image.Image:
@@ -66,6 +66,7 @@ class VinylCircularGlowTemplate(VisualizerTemplate):
         lyrics: LyricsDocument,
         spectrum: AudioSpectrumData,
         theme: ThemePalette,
+        text_style: TextStyleConfig | None = None,
     ) -> dict[str, Any]:
         bg = make_blurred_background(cover_image, width, height, darken=0.50).convert("RGBA")
         disc_d = int(height * (0.33 if not lyrics.is_instrumental else 0.42))
@@ -94,6 +95,7 @@ class VinylCircularGlowTemplate(VisualizerTemplate):
             "lyrics": lyrics,
             "spectrum": spectrum,
             "theme": theme,
+            "text_style": text_style or TextStyleConfig(),
         }
 
     def render_frame(
@@ -159,17 +161,19 @@ class VinylCircularGlowTemplate(VisualizerTemplate):
             active_blk, has_more = find_active_block(lyrics, time_sec)
             if active_blk is not None:
                 lyrics_w = int(w * 0.78)
-                draw_karaoke_block_4lines(
+                render_styled_lyrics_block(
                     canvas,
                     block=active_blk,
                     has_more=has_more,
                     time_sec=time_sec,
-                    x_left=(w - lyrics_w) // 2,
-                    y_top=int(h * 0.745),
-                    max_width=lyrics_w,
-                    preferred_font_size=max(15, int(h * 0.025)),
-                    line_gap=max(22, int(h * 0.040)),
-                    center_align=True,
+                    bass_val=bass,
+                    default_x_left=(w - lyrics_w) // 2,
+                    default_y_top=int(h * 0.745),
+                    default_max_width=lyrics_w,
+                    base_preferred_font_size=max(15, int(h * 0.025)),
+                    base_line_gap=max(22, int(h * 0.040)),
+                    default_center_align=True,
+                    style=ctx.get("text_style"),
                 )
 
         return canvas.convert("RGB")

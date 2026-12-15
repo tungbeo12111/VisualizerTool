@@ -1,8 +1,10 @@
-"""Automatic karaoke word-level alignment and transcription across all device tiers."""
+"""Automatic karaoke word-level alignment, CUDA->CPU failover, and persistent lyrics cache."""
 from __future__ import annotations
 
 from difflib import SequenceMatcher
 import gc
+import hashlib
+import re
 from pathlib import Path
 from typing import Callable
 
@@ -20,9 +22,41 @@ from app.core.lyrics_schema import (
     group_lines_into_blocks,
     synthesize_even_word_timings,
 )
+from app.runtime_paths import ensure_gpu_dll_paths, temp_path
 from app.services.resource_catalog import best_installed_whisper_model_dir
 
 ProgressFn = Callable[[int, str], None]
+
+_HALLUCINATION_RE = re.compile(
+    r"(hãy\s+subscribe|đăng\s+k[ýí]\s*(cho\s*)?kênh|ủng\s+hộ\s+kênh|ghiền\s+mì\s+gõ|"
+    r"lalaschool|la\s+la\s+school|không\s+bỏ\s+lỡ\s+những\s+video|"
+    r"cảm\s+ơn\s+các\s+bạn\s+đã\s+(theo\s+dõi|xem)|hẹn\s+gặp\s+lại|"
+    r"video\s+tiếp\s+theo|thank\s+you\s+for\s+watching|thanks\s+for\s+watching|"
+    r"subtitles\s+by|amara\.org)",
+    re.IGNORECASE,
+)
+
+_VI_DIACRITIC_RE = re.compile(r"[ăâđêôơưĂÂĐÊÔƠƯảấầẩẫậắằẳẵặẻếềểễệỉốồổỗộớờởỡợủứừửữựỳỷỹỵ]")
+
+
+def _is_hallucination(text: str, no_speech_prob: float) -> bool:
+    t = text.strip()
+    if not t:
+        return True
+    if _HALLUCINATION_RE.search(t):
+        return True
+    if no_speech_prob > 0.82 and t.upper() in {"THANK YOU.", "THANK YOU", "CẢM ƠN.", "LET'S GO."}:
+        return True
+    return False
+
+
+def _lyrics_cache_file(ingested: IngestedTrack) -> Path:
+    st = ingested.audio_path.stat()
+    key_raw = f"{ingested.audio_path}|{st.st_size}|{st.st_mtime_ns}|{ingested.raw_lyrics_text}"
+    digest = hashlib.sha1(key_raw.encode("utf-8", errors="ignore")).hexdigest()[:16]
+    cache_dir = Path(temp_path("lyrics_cache"))
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    return cache_dir / f"{ingested.audio_path.stem}_{digest}.lyrics.json"
 
 
 def _align_plain_text_by_energy(
@@ -107,7 +141,6 @@ def _match_reference_lines_to_asr_words(
             for idx_off, r_idx in enumerate(range(i1, i2)):
                 mapped_times[r_idx] = (s_t + idx_off * step, s_t + (idx_off + 1) * step)
 
-    # Interpolate any unmatched reference tokens smoothly between known neighbors
     known = [(idx, val[0], val[1]) for idx, val in enumerate(mapped_times) if val is not None]
     if not known:
         s0, e0 = asr_words[0].start, asr_words[-1].end
@@ -158,57 +191,173 @@ def _match_reference_lines_to_asr_words(
     return lines
 
 
+def _split_active_vocal_regions(y_16k: np.ndarray, sr: int = 16000) -> list[tuple[float, float]]:
+    if y_16k.size < sr:
+        return [(0.0, float(y_16k.size / sr))]
+    intervals = librosa.effects.split(y_16k, top_db=16, frame_length=2048, hop_length=512)
+    total_dur = float(y_16k.size / sr)
+    merged: list[list[float]] = []
+    for s_idx, e_idx in intervals:
+        ts = max(0.0, s_idx / sr - 0.15)
+        te = min(total_dur, e_idx / sr + 0.25)
+        if te - ts < 0.50:
+            continue
+        if merged and (ts - merged[-1][1] < 1.20) and (te - merged[-1][0] < 24.0):
+            merged[-1][1] = te
+        else:
+            merged.append([ts, te])
+    return [(a, b) for a, b in merged] or [(0.0, total_dur)]
+
+
+def _transcribe_with_device(
+    vocals_path: Path,
+    model_dir: Path,
+    *,
+    device: str,
+    compute_type: str,
+    cpu_threads: int,
+    beam_size: int,
+    language_hint: str | None = None,
+) -> list[tuple[float, object]]:
+    from faster_whisper import WhisperModel
+    from faster_whisper.audio import decode_audio
+
+    y_16k = decode_audio(str(vocals_path), sampling_rate=16000)
+    regions = _split_active_vocal_regions(y_16k, sr=16000)
+
+    model = WhisperModel(
+        str(model_dir),
+        device=device,
+        compute_type=compute_type,
+        cpu_threads=cpu_threads,
+    )
+    try:
+        # Suppress single-token YouTube spam triggers (' subscribe', ' Subscribe', ' Subtitles')
+        bad_ids = [-1]
+        if hasattr(model, "hf_tokenizer") and model.hf_tokenizer is not None:
+            for spam_tok in (" subscribe", " Subscribe", " Subtitles"):
+                enc = model.hf_tokenizer.encode(spam_tok, add_special_tokens=False).ids
+                if len(enc) == 1:
+                    bad_ids.append(enc[0])
+        bad_ids = sorted(set(bad_ids))
+
+        lang = language_hint
+        if not lang and regions:
+            loudest = max(
+                regions,
+                key=lambda r: float(np.sqrt(np.mean(y_16k[int(r[0] * 16000) : int(r[1] * 16000)] ** 2) + 1e-9))
+                * min(16.0, r[1] - r[0]),
+            )
+            clip0 = y_16k[int(loudest[0] * 16000) : int(loudest[1] * 16000)]
+            _, info0 = model.transcribe(clip0, vad_filter=False, suppress_tokens=bad_ids)
+            if getattr(info0, "language_probability", 0.0) >= 0.50:
+                lang = info0.language
+
+        collected: list[tuple[float, object]] = []
+        for ts, te in regions:
+            clip = y_16k[int(ts * 16000) : int(te * 16000)]
+            if clip.size < 4000:
+                continue
+            segs_gen, _ = model.transcribe(
+                clip,
+                language=lang,
+                word_timestamps=True,
+                vad_filter=False,
+                suppress_tokens=bad_ids,
+                hallucination_silence_threshold=1.2,
+                beam_size=beam_size,
+                condition_on_previous_text=False,
+            )
+            for seg in segs_gen:
+                collected.append((ts, seg))
+        return collected
+    finally:
+        del model
+
+
 def _run_faster_whisper_words(
     vocals_path: Path,
     model_dir: Path,
     profile: DeviceProfile,
+    language_hint: str | None = None,
 ) -> tuple[list[LyricLine], list[WordTiming]]:
-    from faster_whisper import WhisperModel
+    ensure_gpu_dll_paths()
+    threads = max(2, profile.cpu_threads // 2)
+    beam = 3 if profile.tier == "cpu_saver" else 5
 
-    use_cuda = profile.ai_compute_backend == "cuda"
-    device = "cuda" if use_cuda else "cpu"
-    compute_type = "float16" if use_cuda else "int8"
-
-    try:
-        model = WhisperModel(
-            str(model_dir),
-            device=device,
-            compute_type=compute_type,
-            cpu_threads=max(2, profile.cpu_threads // 2),
+    seg_pairs: list[tuple[float, object]] = []
+    if profile.ai_compute_backend == "cuda":
+        try:
+            seg_pairs = _transcribe_with_device(
+                vocals_path,
+                model_dir,
+                device="cuda",
+                compute_type="float16",
+                cpu_threads=threads,
+                beam_size=beam,
+                language_hint=language_hint,
+            )
+        except Exception as cuda_exc:
+            print(f"[Whisper] CUDA execution failed ({cuda_exc}), falling back to CPU int8...")
+            seg_pairs = _transcribe_with_device(
+                vocals_path,
+                model_dir,
+                device="cpu",
+                compute_type="int8",
+                cpu_threads=threads,
+                beam_size=3,
+                language_hint=language_hint,
+            )
+    else:
+        seg_pairs = _transcribe_with_device(
+            vocals_path,
+            model_dir,
+            device="cpu",
+            compute_type="int8",
+            cpu_threads=threads,
+            beam_size=beam,
+            language_hint=language_hint,
         )
-    except Exception:
-        model = WhisperModel(str(model_dir), device="cpu", compute_type="int8")
-
-    segments, _ = model.transcribe(
-        str(vocals_path),
-        word_timestamps=True,
-        vad_filter=True,
-        beam_size=3 if profile.tier == "cpu_saver" else 5,
-    )
 
     asr_lines: list[LyricLine] = []
     all_words: list[WordTiming] = []
-    for seg in segments:
+    for base_ts, seg in seg_pairs:
+        raw_seg_txt = str(getattr(seg, "text", "") or "").strip().upper()
+        no_speech = float(getattr(seg, "no_speech_prob", 0.0) or 0.0)
+        if _is_hallucination(raw_seg_txt, no_speech):
+            continue
+
         seg_words: list[WordTiming] = []
         for w in getattr(seg, "words", None) or []:
             tok = str(w.word or "").strip().upper()
             if not tok:
                 continue
-            wt = WordTiming(text=tok, start=float(w.start), end=max(float(w.start) + 0.04, float(w.end)))
+            ws = base_ts + float(w.start)
+            we = base_ts + max(float(w.start) + 0.04, float(w.end))
+            wt = WordTiming(text=tok, start=ws, end=we)
             seg_words.append(wt)
             all_words.append(wt)
 
-        seg_text = " ".join(w.text for w in seg_words) or str(seg.text or "").strip().upper()
-        if not seg_text:
+        seg_text = " ".join(w.text for w in seg_words) or raw_seg_txt
+        if not seg_text or _is_hallucination(seg_text, no_speech):
             continue
         if not seg_words:
-            seg_words = synthesize_even_word_timings(seg_text, float(seg.start), float(seg.end))
+            seg_words = synthesize_even_word_timings(
+                seg_text,
+                base_ts + float(getattr(seg, "start", 0.0)),
+                base_ts + float(getattr(seg, "end", 1.5)),
+            )
             all_words.extend(seg_words)
 
-        # Split overly long segments (> 10 words) into readable lyric lines
-        max_words_per_line = 9
-        for chunk_i in range(0, len(seg_words), max_words_per_line):
-            sub_w = seg_words[chunk_i : chunk_i + max_words_per_line]
+        n_w = len(seg_words)
+        if n_w <= 11:
+            chunks = [seg_words]
+        else:
+            n_parts = (n_w + 9) // 10
+            part_sz = (n_w + n_parts - 1) // n_parts
+            chunks = [seg_words[i : i + part_sz] for i in range(0, n_w, part_sz)]
+
+        for sub_w in chunks:
             asr_lines.append(
                 LyricLine(
                     text=" ".join(x.text for x in sub_w),
@@ -218,7 +367,6 @@ def _run_faster_whisper_words(
                 )
             )
 
-    del model
     if profile.unload_ai_before_encode:
         gc.collect()
     return asr_lines, all_words
@@ -228,6 +376,7 @@ def build_lyrics_document(
     ingested: IngestedTrack,
     *,
     enable_karaoke: bool = True,
+    use_cache: bool = True,
     profile: DeviceProfile | None = None,
     progress_cb: ProgressFn | None = None,
 ) -> LyricsDocument:
@@ -250,9 +399,23 @@ def build_lyrics_document(
         doc.duration_sec = ingested.duration_sec
         return doc
 
+    cache_path = _lyrics_cache_file(ingested)
+    if use_cache and cache_path.is_file():
+        try:
+            cached = LyricsDocument.load(cache_path)
+            if not cached.is_instrumental and cached.blocks:
+                cached.title = ingested.title
+                cached.artist = ingested.artist
+                cached.remix_tag = ingested.remix_tag
+                cached.duration_sec = ingested.duration_sec
+                return cached
+        except Exception:
+            pass
+
+    ensure_gpu_dll_paths()
     whisper_dir = best_installed_whisper_model_dir()
 
-    # Try stable-ts forced alignment first if both raw lyrics text and stable_whisper are installed
+    # 1. Try stable-ts forced alignment if raw lyrics text + stable_whisper are installed
     if ingested.raw_lyrics_text:
         try:
             import stable_whisper  # type: ignore
@@ -275,7 +438,7 @@ def build_lyrics_document(
             if aligned_words:
                 lines = _match_reference_lines_to_asr_words(ref_lines, aligned_words, ingested.duration_sec)
                 blocks = group_lines_into_blocks(lines, lines_per_block=4, duration_sec=ingested.duration_sec)
-                return LyricsDocument(
+                doc = LyricsDocument(
                     title=ingested.title,
                     artist=ingested.artist,
                     remix_tag=ingested.remix_tag,
@@ -284,22 +447,26 @@ def build_lyrics_document(
                     is_instrumental=False,
                     blocks=blocks,
                 )
+                doc.save(cache_path)
+                return doc
         except Exception:
             pass
 
+    # 2. Faster-Whisper GPU/CPU word-level transcription
     if whisper_dir is not None:
         try:
             if progress_cb:
-                progress_cb(20, "Đang lọc giọng hát khỏi nhạc nền Remix...")
+                progress_cb(22, "Đang lọc giọng hát khỏi nhạc nền Remix...")
             vocals = separate_vocals_if_available(ingested.audio_path, profile=prof)
             if progress_cb:
-                progress_cb(50, "Đang nhận diện & căn mốc Karaoke từng từ bằng AI...")
-            asr_lines, asr_words = _run_faster_whisper_words(vocals, whisper_dir, prof)
+                progress_cb(48, "AI đang nhận diện lời bài hát & căn mốc Karaoke từng từ...")
+            lang_hint = "vi" if _VI_DIACRITIC_RE.search(f"{ingested.title} {ingested.artist}") else None
+            asr_lines, asr_words = _run_faster_whisper_words(vocals, whisper_dir, prof, language_hint=lang_hint)
             if ingested.raw_lyrics_text and asr_words:
                 ref_lines = [ln.strip().upper() for ln in ingested.raw_lyrics_text.splitlines() if ln.strip()]
                 matched = _match_reference_lines_to_asr_words(ref_lines, asr_words, ingested.duration_sec)
                 blocks = group_lines_into_blocks(matched, lines_per_block=4, duration_sec=ingested.duration_sec)
-                return LyricsDocument(
+                doc = LyricsDocument(
                     title=ingested.title,
                     artist=ingested.artist,
                     remix_tag=ingested.remix_tag,
@@ -308,9 +475,11 @@ def build_lyrics_document(
                     is_instrumental=False,
                     blocks=blocks,
                 )
+                doc.save(cache_path)
+                return doc
             if asr_lines:
                 blocks = group_lines_into_blocks(asr_lines, lines_per_block=4, duration_sec=ingested.duration_sec)
-                return LyricsDocument(
+                doc = LyricsDocument(
                     title=ingested.title,
                     artist=ingested.artist,
                     remix_tag=ingested.remix_tag,
@@ -319,8 +488,10 @@ def build_lyrics_document(
                     is_instrumental=False,
                     blocks=blocks,
                 )
-        except Exception:
-            pass
+                doc.save(cache_path)
+                return doc
+        except Exception as exc:
+            print(f"[LyricsAligner] Faster-Whisper error: {exc}")
 
     if ingested.raw_lyrics_text:
         return _align_plain_text_by_energy(

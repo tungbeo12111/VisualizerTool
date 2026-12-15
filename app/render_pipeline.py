@@ -19,6 +19,7 @@ from app.core.lyrics_schema import LyricsDocument
 from app.h264_encoding import encoder_args, preferred_encoder
 from app.runtime_paths import find_ffmpeg, subprocess_hidden_kwargs
 from app.templates.registry import get_template, get_theme
+from app.templates.text_effects import TextStyleConfig
 
 ProgressFn = Callable[[int, str], None]
 
@@ -30,11 +31,16 @@ class PreparedRenderSession:
     spectrum: AudioSpectrumData
     template_id: str
     theme_id: str
+    text_style: TextStyleConfig
     width: int
     height: int
     fps: int
     profile: DeviceProfile
     template_ctx: dict
+
+    def set_text_style(self, style: TextStyleConfig) -> None:
+        self.text_style = style
+        self.template_ctx["text_style"] = style
 
 
 def resolve_resolution_for_device(template_id: str, profile: DeviceProfile, resolution_override: str = "") -> tuple[int, int]:
@@ -56,12 +62,14 @@ def prepare_session(
     *,
     template_id: str = "supercar_dual_wing",
     theme_id: str = "sunset_rainbow",
+    text_style: TextStyleConfig | None = None,
     custom_cover_path: str | Path | None = None,
     custom_title: str = "",
     custom_artist: str = "",
     custom_remix_tag: str = "",
     custom_lyrics_text: str = "",
     existing_lyrics_doc: LyricsDocument | None = None,
+    existing_spectrum: AudioSpectrumData | None = None,
     enable_karaoke: bool = True,
     fps: int = 0,
     resolution: str = "",
@@ -90,14 +98,17 @@ def prepare_session(
     if max_duration_sec and max_duration_sec > 0:
         ingested.duration_sec = min(ingested.duration_sec or max_duration_sec, max_duration_sec)
 
-    if progress_cb:
-        progress_cb(18, "Đang phân tích phổ tần số sóng nhạc FFT...")
-    spectrum = analyze_spectrum(
-        ingested.audio_path,
-        fps=target_fps,
-        n_bands=72,
-        max_duration_sec=max_duration_sec,
-    )
+    if existing_spectrum is not None:
+        spectrum = existing_spectrum
+    else:
+        if progress_cb:
+            progress_cb(18, "Đang phân tích phổ tần số sóng nhạc FFT...")
+        spectrum = analyze_spectrum(
+            ingested.audio_path,
+            fps=target_fps,
+            n_bands=72,
+            max_duration_sec=max_duration_sec,
+        )
 
     if existing_lyrics_doc is not None:
         lyrics = existing_lyrics_doc
@@ -112,6 +123,7 @@ def prepare_session(
     if progress_cb:
         progress_cb(68, f"Đang dựng lớp nền & hiệu ứng mẫu '{tmpl.display_name_vi}'...")
 
+    style_cfg = text_style or TextStyleConfig()
     cover_img = Image.open(ingested.cover_image_path).convert("RGB")
     ctx = tmpl.prepare(
         width=width,
@@ -120,6 +132,7 @@ def prepare_session(
         lyrics=lyrics,
         spectrum=spectrum,
         theme=theme,
+        text_style=style_cfg,
     )
 
     return PreparedRenderSession(
@@ -128,6 +141,7 @@ def prepare_session(
         spectrum=spectrum,
         template_id=template_id,
         theme_id=theme_id,
+        text_style=style_cfg,
         width=width,
         height=height,
         fps=target_fps,

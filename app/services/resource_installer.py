@@ -149,6 +149,15 @@ def _install_fonts_and_artworks(progress_cb: ProgressCallback | None = None) -> 
     _emit(progress_cb, 100, "Đã hoàn tất Bộ Font Tiếng Việt & Artwork mặc định.")
 
 
+def _run_pip_uninstall(packages: list[str]) -> None:
+    uv_exe = shutil.which("uv")
+    if uv_exe:
+        cmd = [uv_exe, "pip", "uninstall", "--python", sys.executable, *packages]
+    else:
+        cmd = [sys.executable, "-m", "pip", "uninstall", "-y", *packages]
+    subprocess.run(cmd, capture_output=True, **subprocess_text_kwargs())
+
+
 def _run_pip_install(packages: list[str], progress_cb: ProgressCallback | None, label: str) -> None:
     _emit(progress_cb, 15, f"Đang cài đặt thư viện tối ưu: {label}...")
     uv_exe = shutil.which("uv")
@@ -214,15 +223,18 @@ def install_resource(resource_id: str, progress_cb: ProgressCallback | None = No
         return
 
     if resource_id == "accel:nvidia-cuda128":
+        _run_pip_uninstall(["onnxruntime", "onnxruntime-directml"])
         _run_pip_install(
             [
-                "onnxruntime-gpu",
+                "onnxruntime-gpu>=1.20.1,<1.23",
                 "ctranslate2>=4.6.3,<5",
                 "faster-whisper",
                 "huggingface_hub",
                 "av<19",
                 "nvidia-cublas-cu12",
                 "nvidia-cudnn-cu12",
+                "nvidia-cuda-runtime-cu12",
+                "nvidia-cufft-cu12",
             ],
             progress_cb,
             "Gói Tăng Tốc GPU NVIDIA (CUDA 12)",
@@ -231,6 +243,7 @@ def install_resource(resource_id: str, progress_cb: ProgressCallback | None = No
         return
 
     if resource_id == "accel:directml-vulkan":
+        _run_pip_uninstall(["onnxruntime", "onnxruntime-gpu"])
         _run_pip_install(
             [
                 "onnxruntime-directml",
@@ -246,6 +259,7 @@ def install_resource(resource_id: str, progress_cb: ProgressCallback | None = No
         return
 
     if resource_id == "accel:cpu-lowmem":
+        _run_pip_uninstall(["onnxruntime-gpu", "onnxruntime-directml"])
         _run_pip_install(
             [
                 "onnxruntime",

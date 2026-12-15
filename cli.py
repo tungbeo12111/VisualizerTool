@@ -14,6 +14,7 @@ from app.core.device_profiler import detect_device_profile
 from app.render_pipeline import prepare_session, render_session_to_mp4, render_still_frame
 from app.runtime_paths import output_path
 from app.templates.registry import list_templates, list_themes
+from app.templates.text_effects import POSITION_PRESETS, TEXT_EFFECTS, TextStyleConfig, parse_hex_color
 
 
 def _progress(pct: int, msg: str) -> None:
@@ -37,6 +38,13 @@ def main() -> int:
     p_render.add_argument("--artist", default="", help="Tên ca sĩ tùy chọn")
     p_render.add_argument("--remix", default="", help="Nhãn Remix tùy chọn")
     p_render.add_argument("--no-karaoke", action="store_true", help="Tắt lời Karaoke (chỉ chạy sóng nhạc)")
+    p_render.add_argument("--text-effect", default="karaoke_wipe", choices=[k for k, _ in TEXT_EFFECTS], help="Hiệu ứng chữ Karaoke")
+    p_render.add_argument("--text-scale", type=float, default=1.0, help="Tỷ lệ cỡ chữ (vd: 1.0 = 100%%, 1.3 = 130%%)")
+    p_render.add_argument("--text-color", default="#FFFFFF", help="Mã màu Hex cho chữ đang hát (vd: #FFD166)")
+    p_render.add_argument("--text-dim-color", default="#D2DEEE", help="Mã màu Hex cho chữ chưa hát")
+    p_render.add_argument("--text-pos", default="template_default", choices=[k for k, _ in POSITION_PRESETS], help="Vị trí đặt khối chữ")
+    p_render.add_argument("--text-offset-x", type=float, default=0.0, help="Dịch ngang X (-50 đến +50 %%)")
+    p_render.add_argument("--text-offset-y", type=float, default=0.0, help="Dịch dọc Y (-50 đến +50 %%)")
     p_render.add_argument("--fps", type=int, default=0, help="FPS xuất video (mặc định tự tối ưu theo máy)")
     p_render.add_argument("--resolution", default="", help="Độ phân giải tùy chọn (vd: 1920x1080, 1280x720)")
     p_render.add_argument("--duration", type=float, default=0.0, help="Giới hạn số giây xuất thử (0 = toàn bài)")
@@ -73,10 +81,21 @@ def main() -> int:
         if args.lyrics and Path(args.lyrics).is_file():
             lyrics_txt = Path(args.lyrics).read_text(encoding="utf-8-sig", errors="replace")
 
+        style_cfg = TextStyleConfig(
+            effect_id=args.text_effect,
+            font_scale=args.text_scale,
+            active_color=parse_hex_color(args.text_color, (255, 255, 255)),
+            inactive_color=parse_hex_color(args.text_dim_color, (210, 222, 238)),
+            position_preset=args.text_pos,
+            offset_x_pct=args.text_offset_x,
+            offset_y_pct=args.text_offset_y,
+        )
+
         session = prepare_session(
             audio_file,
             template_id=args.template,
             theme_id=args.theme,
+            text_style=style_cfg,
             custom_cover_path=args.cover or None,
             custom_title=args.title,
             custom_artist=args.artist,

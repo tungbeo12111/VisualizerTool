@@ -1,4 +1,4 @@
-"""Device-adaptive vocal separation (UVR-MDX ONNX / Demucs fallback)."""
+"""Device-adaptive vocal separation (overlap-trimmed UVR-MDX ONNX with bounded VRAM)."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -10,7 +10,7 @@ from scipy.signal.windows import hann as periodic_hann
 import soundfile as sf
 
 from app.core.device_profiler import DeviceProfile, detect_device_profile
-from app.runtime_paths import bin_path, find_ffmpeg, subprocess_hidden_kwargs, temp_path
+from app.runtime_paths import bin_path, ensure_gpu_dll_paths, find_ffmpeg, subprocess_hidden_kwargs, temp_path
 from app.services.resource_catalog import is_resource_installed
 
 DIM_F = 3072
@@ -71,19 +71,21 @@ def separate_vocals_if_available(
     *,
     profile: DeviceProfile | None = None,
 ) -> Path:
-    """Return isolated vocals WAV path if vocal separation add-on is installed, else original audio_path."""
+    """Return isolated vocals WAV path using overlap-trimmed UVR-MDX-NET, or original audio_path if unavailable."""
     src = Path(audio_path).resolve()
     prof = profile or detect_device_profile()
 
     if not is_resource_installed("addon:vocal-uvr"):
         return src
 
+    ensure_gpu_dll_paths()
     try:
         import onnxruntime as ort
-    except ImportError:
+    except Exception:
         return src
 
-    out_vocals = Path(temp_path(f"vocals_{src.stem}.wav"))
+    st = src.stat()
+    out_vocals = Path(temp_path(f"vocals_v3_{src.stem}_{st.st_size}.wav"))
     if out_vocals.is_file() and out_vocals.stat().st_size > 40_000:
         return out_vocals
 
@@ -93,40 +95,53 @@ def separate_vocals_if_available(
         session = ort.InferenceSession(model_file, providers=providers)
         input_name = session.get_inputs()[0].name
 
-        mix = _decode_stereo_44k(src)  # (2, N)
-        orig_len = mix.shape[1]
+        cmix = _decode_stereo_44k(src)  # (2, N)
+        n_sample = cmix.shape[1]
+        if n_sample < 4096:
+            return src
+
         chunk_size = HOP * (DIM_T - 1)
-        pad = (chunk_size - (orig_len % chunk_size)) % chunk_size
-        padded = np.pad(mix, ((0, 0), (0, pad)), mode="constant")
+        trim = N_FFT // 2
+        gen_size = chunk_size - 2 * trim
+        pad = (gen_size - (n_sample % gen_size)) % gen_size
+
+        mix_p = np.concatenate(
+            [
+                np.zeros((2, trim), dtype=np.float32),
+                cmix,
+                np.zeros((2, pad + trim), dtype=np.float32),
+            ],
+            axis=1,
+        )
 
         window = periodic_hann(N_FFT, sym=False).astype(np.float32)
-        inst_chunks: list[np.ndarray] = []
-        n_chunks = padded.shape[1] // chunk_size
+        n_bins = N_FFT // 2 + 1
+        inst_pieces: list[np.ndarray] = []
 
-        for idx in range(n_chunks):
-            seg = padded[:, idx * chunk_size : (idx + 1) * chunk_size]
-            stfts = []
-            for ch in range(2):
-                z = librosa.stft(seg[ch], n_fft=N_FFT, hop_length=HOP, window=window, center=True)
-                z = z[:DIM_F, :DIM_T]
-                stfts.extend([np.real(z), np.imag(z)])
-            inp = np.stack(stfts, axis=0)[None, ...].astype(np.float32)  # (1, 4, DIM_F, DIM_T)
+        for pos in range(0, n_sample + pad, gen_size):
+            wv = mix_p[:, pos : pos + chunk_size]
+            z0 = librosa.stft(wv[0], n_fft=N_FFT, hop_length=HOP, window=window, center=True)
+            z1 = librosa.stft(wv[1], n_fft=N_FFT, hop_length=HOP, window=window, center=True)
+            inp = np.stack(
+                [np.real(z0), np.imag(z0), np.real(z1), np.imag(z1)],
+                axis=0,
+            )[None, :, :DIM_F, :DIM_T].astype(np.float32)
+
             pred = session.run(None, {input_name: inp})[0][0]  # (4, DIM_F, DIM_T)
+            pred_pad = np.pad(pred, ((0, 0), (0, n_bins - DIM_F), (0, 0)))
 
-            n_bins = N_FFT // 2 + 1
             rec_ch = []
             for ch in range(2):
-                real_p = np.pad(pred[ch * 2], ((0, n_bins - DIM_F), (0, 0)))
-                imag_p = np.pad(pred[ch * 2 + 1], ((0, n_bins - DIM_F), (0, 0)))
-                spec_c = real_p + 1j * imag_p
+                spec_c = pred_pad[ch * 2] + 1j * pred_pad[ch * 2 + 1]
                 wav_c = librosa.istft(spec_c, hop_length=HOP, window=window, center=True, length=chunk_size)
-                rec_ch.append(wav_c)
-            inst_chunks.append(np.stack(rec_ch, axis=0))
+                rec_ch.append(wav_c[trim:-trim])
+            inst_pieces.append(np.stack(rec_ch, axis=0))
 
-        inst = np.concatenate(inst_chunks, axis=1)[:, :orig_len]
-        vocals = np.clip(mix - inst, -1.0, 1.0)
+        inst = np.concatenate(inst_pieces, axis=1)[:, :n_sample]
+        vocals = np.clip(cmix - inst, -1.0, 1.0)
         sf.write(str(out_vocals), vocals.T, SR)
         del session
         return out_vocals
-    except Exception:
+    except Exception as exc:
+        print(f"[VocalSeparator] Fallback to original mix: {exc}")
         return src

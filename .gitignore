@@ -9,6 +9,7 @@ venv/
 bin/
 models/
 output/
+temp/
 *.mp4
 *.onnx
 
