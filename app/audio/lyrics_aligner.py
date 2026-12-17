@@ -1,4 +1,4 @@
-"""Automatic karaoke word-level alignment, CUDA->CPU failover, and persistent lyrics cache."""
+"""Vietnamese-first karaoke word-level alignment (VinAI PhoWhisper + Stable-TS GPU Forced Alignment)."""
 from __future__ import annotations
 
 from difflib import SequenceMatcher
@@ -11,7 +11,8 @@ from typing import Callable
 import librosa
 import numpy as np
 
-from app.audio.media_ingest import IngestedTrack
+from app.audio.media_ingest import IngestedTrack, parse_lrc_text
+from app.audio.online_lyrics import fetch_online_lyrics
 from app.audio.spectrum_analyzer import decode_audio_mono
 from app.audio.vocal_separator import separate_vocals_if_available
 from app.core.device_profiler import DeviceProfile, detect_device_profile
@@ -27,36 +28,84 @@ from app.services.resource_catalog import best_installed_whisper_model_dir
 
 ProgressFn = Callable[[int, str], None]
 
+_CACHE_VERSION = "v7_lowercase_phowhisper_autohide"
+
 _HALLUCINATION_RE = re.compile(
-    r"(hãy\s+subscribe|đăng\s+k[ýí]\s*(cho\s*)?kênh|ủng\s+hộ\s+kênh|ghiền\s+mì\s+gõ|"
-    r"lalaschool|la\s+la\s+school|không\s+bỏ\s+lỡ\s+những\s+video|"
-    r"cảm\s+ơn\s+các\s+bạn\s+đã\s+(theo\s+dõi|xem)|hẹn\s+gặp\s+lại|"
-    r"video\s+tiếp\s+theo|thank\s+you\s+for\s+watching|thanks\s+for\s+watching|"
-    r"subtitles\s+by|amara\.org)",
+    r"(hãy\s+subscribe|đăng\s+k[ýí]\s*(cho\s*)?kênh|ủng\s+hộ\s*(kênh|nhóm\s+nhạc)|"
+    r"ghiền\s+mì\s+gõ|lalaschool|la\s+la\s+school|không\s+bỏ\s+lỡ\s+những\s+video|"
+    r"cảm\s+ơn\s+các\s+bạn\s+đã\s+(theo\s+dõi|xem)|chào\s+tạm\s+biệt(\s+và\s+hẹn\s+gặp\s+lại)?|"
+    r"hẹn\s+gặp\s+lại(\s+các\s+bạn)?|thông\s+tin\s+tiếp\s+theo|video\s+tiếp\s+theo|"
+    r"thank\s+you\s+for\s+watching|thanks\s+for\s+watching|subtitles\s+by|amara\.org|"
+    r"nhằm\s+tiếp\s+tục\s+đăng\s+ký)",
     re.IGNORECASE,
 )
 
 _VI_DIACRITIC_RE = re.compile(r"[ăâđêôơưĂÂĐÊÔƠƯảấầẩẫậắằẳẵặẻếềểễệỉốồổỗộớờởỡợủứừửữựỳỷỹỵ]")
 
 
-def _is_hallucination(text: str, no_speech_prob: float) -> bool:
+def _is_hallucination(text: str, no_speech_prob: float = 0.0) -> bool:
     t = text.strip()
     if not t:
         return True
     if _HALLUCINATION_RE.search(t):
         return True
-    if no_speech_prob > 0.82 and t.upper() in {"THANK YOU.", "THANK YOU", "CẢM ƠN.", "LET'S GO."}:
+    if no_speech_prob > 0.85 and t.upper() in {"THANK YOU.", "THANK YOU", "CẢM ƠN.", "LET'S GO."}:
         return True
     return False
 
 
-def _lyrics_cache_file(ingested: IngestedTrack) -> Path:
+def _lyrics_cache_file(
+    ingested: IngestedTrack,
+    *,
+    language_mode: str = "vi",
+    auto_fetch_online_lyrics: bool = True,
+) -> Path:
     st = ingested.audio_path.stat()
-    key_raw = f"{ingested.audio_path}|{st.st_size}|{st.st_mtime_ns}|{ingested.raw_lyrics_text}"
+    key_raw = (
+        f"{_CACHE_VERSION}|{language_mode}|{int(auto_fetch_online_lyrics)}|"
+        f"{ingested.audio_path}|{st.st_size}|{st.st_mtime_ns}|{ingested.raw_lyrics_text}"
+    )
     digest = hashlib.sha1(key_raw.encode("utf-8", errors="ignore")).hexdigest()[:16]
     cache_dir = Path(temp_path("lyrics_cache"))
     cache_dir.mkdir(parents=True, exist_ok=True)
     return cache_dir / f"{ingested.audio_path.stem}_{digest}.lyrics.json"
+
+
+def _sanitize_word_timings(words: list[WordTiming], *, max_word_dur: float = 1.15) -> list[WordTiming]:
+    """Fix premature intro-noise latching, pause absorption, and end-of-line tail stretching."""
+    if not words:
+        return []
+    raw = [WordTiming(text=w.text, start=max(0.0, float(w.start)), end=max(float(w.start) + 0.05, float(w.end))) for w in words]
+
+    # Guard against first 1-4 words latching onto an instrumental intro chop seconds before the rest of the line
+    n = len(raw)
+    if n >= 4:
+        for split_idx in range(1, min(5, n)):
+            gap = raw[split_idx].start - raw[split_idx - 1].end
+            if gap > 2.6:
+                anchor = raw[split_idx].start
+                step = 0.28
+                for k in range(split_idx):
+                    ns = max(0.0, anchor - (split_idx - k) * step)
+                    ne = max(ns + 0.06, anchor - (split_idx - k - 1) * step - 0.02)
+                    raw[k] = WordTiming(text=raw[k].text, start=ns, end=ne)
+                break
+
+    cleaned: list[WordTiming] = []
+    for idx, w in enumerate(raw):
+        s, e = w.start, w.end
+        if e - s > max_word_dur:
+            if idx == n - 1:
+                e = s + min(max_word_dur, 0.95)
+            else:
+                s = max(s, e - 0.55)
+        if cleaned and s < cleaned[-1].end:
+            mid = max(cleaned[-1].start + 0.04, min(s, cleaned[-1].end))
+            cleaned[-1] = WordTiming(text=cleaned[-1].text, start=cleaned[-1].start, end=mid)
+            s = mid
+            e = max(s + 0.05, e)
+        cleaned.append(WordTiming(text=w.text, start=s, end=e))
+    return cleaned
 
 
 def _align_plain_text_by_energy(
@@ -180,6 +229,7 @@ def _match_reference_lines_to_asr_words(
             st, en = mapped_times[cursor_idx] or (0.0, 0.3)
             w_list.append(WordTiming(text=tok, start=st, end=max(st + 0.04, en)))
             cursor_idx += 1
+        w_list = _sanitize_word_timings(w_list, max_word_dur=1.45)
         lines.append(
             LyricLine(
                 text=" ".join(line_toks),
@@ -191,22 +241,187 @@ def _match_reference_lines_to_asr_words(
     return lines
 
 
-def _split_active_vocal_regions(y_16k: np.ndarray, sr: int = 16000) -> list[tuple[float, float]]:
+def _split_active_vocal_regions(
+    y_16k: np.ndarray,
+    sr: int = 16000,
+    *,
+    top_db: int = 20,
+    max_window_sec: float = 16.0,
+    overlap_sec: float = 1.2,
+) -> list[tuple[float, float]]:
+    """Detect active vocal regions gently (top_db=26) and slice long choruses into overlapping 16s windows."""
     if y_16k.size < sr:
         return [(0.0, float(y_16k.size / sr))]
-    intervals = librosa.effects.split(y_16k, top_db=16, frame_length=2048, hop_length=512)
     total_dur = float(y_16k.size / sr)
+    intervals = librosa.effects.split(y_16k, top_db=top_db, frame_length=2048, hop_length=512)
     merged: list[list[float]] = []
     for s_idx, e_idx in intervals:
-        ts = max(0.0, s_idx / sr - 0.15)
-        te = min(total_dur, e_idx / sr + 0.25)
-        if te - ts < 0.50:
+        ts = max(0.0, s_idx / sr - 0.20)
+        te = min(total_dur, e_idx / sr + 0.30)
+        if te - ts < 0.45:
             continue
-        if merged and (ts - merged[-1][1] < 1.20) and (te - merged[-1][0] < 24.0):
+        if merged and (ts - merged[-1][1] < 1.0):
             merged[-1][1] = te
         else:
             merged.append([ts, te])
-    return [(a, b) for a, b in merged] or [(0.0, total_dur)]
+
+    if not merged:
+        merged = [[0.0, total_dur]]
+
+    # Slice any long continuous chorus (> max_window_sec) into overlapping windows so Whisper never stalls
+    windows: list[tuple[float, float]] = []
+    step = max(4.0, max_window_sec - overlap_sec)
+    for start_t, end_t in merged:
+        if end_t - start_t <= max_window_sec + 1.5:
+            windows.append((start_t, end_t))
+        else:
+            cur = start_t
+            while cur < end_t - 0.6:
+                win_end = min(end_t, cur + max_window_sec)
+                windows.append((cur, win_end))
+                if win_end >= end_t:
+                    break
+                cur += step
+    return windows
+
+
+def _run_stable_ts_forced_align(
+    vocals_path: Path,
+    raw_lyrics_text: str,
+    model_dir: Path,
+    profile: DeviceProfile,
+    *,
+    language: str,
+    duration_sec: float,
+    auto_trim_unsung_lines: bool = False,
+) -> list[LyricLine]:
+    """Run millisecond-accurate forced alignment on GPU/CPU using stable-ts + Faster-Whisper/PhoWhisper."""
+    import stable_whisper  # type: ignore
+
+    ensure_gpu_dll_paths()
+    threads = max(2, profile.cpu_threads // 2)
+    # IMPORTANT: PhoWhisper BPE vocabulary expects lowercase Vietnamese diacritics ("ập", "đến", "mỗi")!
+    # Passing ALL-UPPERCASE breaks Vietnamese diacritics into raw byte tokens (p=0.00). Align in lowercase, uppercase after!
+    raw_ref_lines = [ln.strip() for ln in raw_lyrics_text.splitlines() if ln.strip()]
+    ref_lines_lower: list[str] = []
+    for ln in raw_ref_lines:
+        toks = [re.sub(r"[^\w]", "", t.lower(), flags=re.UNICODE).strip() for t in ln.split()]
+        toks = [t for t in toks if t]
+        if toks:
+            ref_lines_lower.append(" ".join(toks))
+    if not ref_lines_lower:
+        return []
+
+    y_voc = decode_audio_mono(vocals_path, sr=16000)
+    win_rms = librosa.feature.rms(y=y_voc, frame_length=2048, hop_length=1024)[0]
+    active_rms = win_rms[win_rms > 1e-4]
+    ref_vocal_rms = float(np.percentile(active_rms, 90)) if active_rms.size else 0.05
+    ref_vocal_db = 20.0 * np.log10(ref_vocal_rms + 1e-12)
+
+    attempts = (
+        [("cuda", "float16"), ("cpu", "int8")]
+        if profile.ai_compute_backend == "cuda"
+        else [("cpu", "int8")]
+    )
+    last_exc: Exception | None = None
+    for dev, ctype in attempts:
+        model = None
+        try:
+            model = stable_whisper.load_faster_whisper(
+                str(model_dir),
+                device=dev,
+                compute_type=ctype,
+                cpu_threads=threads,
+            )
+            aligned = model.align(str(vocals_path), "\n".join(ref_lines_lower), language=language)
+            aligned_raw = [
+                w
+                for seg in (getattr(aligned, "segments", None) or [])
+                for w in (getattr(seg, "words", None) or [])
+                if str(getattr(w, "word", "") or "").strip()
+            ]
+            if not aligned_raw:
+                continue
+
+            def _norm_w(s: str) -> str:
+                return re.sub(r"[^\w]", "", s.lower(), flags=re.UNICODE)
+
+            # Consume aligned words sequentially 1-to-1 per line (merging any split subword token)
+            scored_lines: list[tuple[LyricLine, float, float, float]] = []
+            cursor = 0
+            n_raw = len(aligned_raw)
+            for ln_low in ref_lines_lower:
+                if cursor >= n_raw:
+                    break
+                toks_low = ln_low.split()
+                w_list: list[WordTiming] = []
+                probs: list[float] = []
+                complete_line = True
+                for tok_l in toks_low:
+                    if cursor >= n_raw:
+                        complete_line = False
+                        break
+                    w0 = aligned_raw[cursor]
+                    t0 = _norm_w(str(getattr(w0, "word", "")))
+                    ws = float(getattr(w0, "start", 0.0))
+                    we = float(getattr(w0, "end", ws + 0.1))
+                    wp = float(getattr(w0, "probability", 0.5) or 0.0)
+                    cursor += 1
+                    # If tokenizer split one word into two subword tokens, merge them cleanly
+                    if t0 != tok_l and cursor < n_raw:
+                        t1 = _norm_w(str(getattr(aligned_raw[cursor], "word", "")))
+                        if t0 + t1 == tok_l:
+                            we = float(getattr(aligned_raw[cursor], "end", we))
+                            wp = max(wp, float(getattr(aligned_raw[cursor], "probability", 0.5) or 0.0))
+                            cursor += 1
+                    w_list.append(WordTiming(text=tok_l.upper(), start=ws, end=max(ws + 0.05, we)))
+                    probs.append(wp)
+
+                if not complete_line:
+                    if auto_trim_unsung_lines or not w_list:
+                        break
+                    rem_toks = [t.upper() for t in toks_low[len(w_list) :]]
+                    s_last = w_list[-1].end
+                    w_list.extend(synthesize_even_word_timings(" ".join(rem_toks), s_last, s_last + 0.35 * len(rem_toks)))
+
+                raw_dur = w_list[-1].end - w_list[0].start
+                w_list = _sanitize_word_timings(w_list, max_word_dur=1.45)
+                s_idx = max(0, min(y_voc.size - 1, int(w_list[0].start * 16000)))
+                e_idx = max(s_idx + 160, min(y_voc.size, int(w_list[-1].end * 16000)))
+                seg_rms = float(np.sqrt(np.mean(y_voc[s_idx:e_idx] ** 2) + 1e-12))
+                line_db = 20.0 * np.log10(seg_rms + 1e-12)
+                avg_p = float(np.mean(probs)) if probs else 0.0
+                ln_upper = " ".join(w.text for w in w_list)
+                scored_lines.append((
+                    LyricLine(text=ln_upper, start_sec=w_list[0].start, end_sec=w_list[-1].end, words=w_list),
+                    avg_p,
+                    raw_dur,
+                    line_db,
+                ))
+
+            if auto_trim_unsung_lines and len(scored_lines) >= 4:
+                # Trim trailing un-sung lines at the end of a remix using BOTH alignment confidence AND Demucs vocal RMS
+                last_good = len(scored_lines) - 1
+                while last_good >= 2:
+                    ln_o, avg_p, raw_dur, line_db = scored_lines[last_good]
+                    at_track_end = duration_sec > 20.0 and ln_o.start_sec >= duration_sec - 3.5
+                    quiet_outro = line_db < (ref_vocal_db - 13.0)
+                    if avg_p < 0.25 or raw_dur < 0.45 or at_track_end or quiet_outro:
+                        last_good -= 1
+                    else:
+                        break
+                scored_lines = scored_lines[: last_good + 1]
+            return [ln for ln, _, _, _ in scored_lines]
+        except Exception as exc:
+            last_exc = exc
+            print(f"[StableTS-Align] {dev}/{ctype} failed: {exc}")
+        finally:
+            if model is not None:
+                del model
+            gc.collect()
+    if last_exc:
+        raise last_exc
+    return []
 
 
 def _transcribe_with_device(
@@ -232,10 +447,9 @@ def _transcribe_with_device(
         cpu_threads=cpu_threads,
     )
     try:
-        # Suppress single-token YouTube spam triggers (' subscribe', ' Subscribe', ' Subtitles')
         bad_ids = [-1]
         if hasattr(model, "hf_tokenizer") and model.hf_tokenizer is not None:
-            for spam_tok in (" subscribe", " Subscribe", " Subtitles"):
+            for spam_tok in (" subscribe", " Subscribe", " Subtitles", " đăng ký"):
                 enc = model.hf_tokenizer.encode(spam_tok, add_special_tokens=False).ids
                 if len(enc) == 1:
                     bad_ids.append(enc[0])
@@ -246,7 +460,7 @@ def _transcribe_with_device(
             loudest = max(
                 regions,
                 key=lambda r: float(np.sqrt(np.mean(y_16k[int(r[0] * 16000) : int(r[1] * 16000)] ** 2) + 1e-9))
-                * min(16.0, r[1] - r[0]),
+                * min(15.0, r[1] - r[0]),
             )
             clip0 = y_16k[int(loudest[0] * 16000) : int(loudest[1] * 16000)]
             _, info0 = model.transcribe(clip0, vad_filter=False, suppress_tokens=bad_ids)
@@ -262,11 +476,12 @@ def _transcribe_with_device(
                 clip,
                 language=lang,
                 word_timestamps=True,
-                vad_filter=False,
+                vad_filter=True,
+                vad_parameters={"threshold": 0.30, "min_silence_duration_ms": 450, "speech_pad_ms": 220},
                 suppress_tokens=bad_ids,
-                hallucination_silence_threshold=1.2,
                 beam_size=beam_size,
                 condition_on_previous_text=False,
+                no_speech_threshold=0.70,
             )
             for seg in segs_gen:
                 collected.append((ts, seg))
@@ -321,10 +536,13 @@ def _run_faster_whisper_words(
 
     asr_lines: list[LyricLine] = []
     all_words: list[WordTiming] = []
+    last_end_ts = -1.0
+
     for base_ts, seg in seg_pairs:
         raw_seg_txt = str(getattr(seg, "text", "") or "").strip().upper()
         no_speech = float(getattr(seg, "no_speech_prob", 0.0) or 0.0)
-        if _is_hallucination(raw_seg_txt, no_speech):
+        avg_lp = float(getattr(seg, "avg_logprob", 0.0) or 0.0)
+        if no_speech > 0.55 or avg_lp < -0.95 or _is_hallucination(raw_seg_txt, no_speech):
             continue
 
         seg_words: list[WordTiming] = []
@@ -333,21 +551,28 @@ def _run_faster_whisper_words(
             if not tok:
                 continue
             ws = base_ts + float(w.start)
-            we = base_ts + max(float(w.start) + 0.04, float(w.end))
+            we = base_ts + max(float(w.start) + 0.05, float(w.end))
+            # Skip duplicate words already captured in the overlapping previous window
+            if ws < last_end_ts - 0.12:
+                continue
             wt = WordTiming(text=tok, start=ws, end=we)
             seg_words.append(wt)
-            all_words.append(wt)
 
         seg_text = " ".join(w.text for w in seg_words) or raw_seg_txt
         if not seg_text or _is_hallucination(seg_text, no_speech):
             continue
         if not seg_words:
-            seg_words = synthesize_even_word_timings(
-                seg_text,
-                base_ts + float(getattr(seg, "start", 0.0)),
-                base_ts + float(getattr(seg, "end", 1.5)),
-            )
-            all_words.extend(seg_words)
+            s_abs = base_ts + float(getattr(seg, "start", 0.0))
+            e_abs = base_ts + float(getattr(seg, "end", 1.5))
+            if s_abs < last_end_ts - 0.15:
+                continue
+            seg_words = synthesize_even_word_timings(seg_text, s_abs, e_abs)
+
+        seg_words = _sanitize_word_timings(seg_words, max_word_dur=1.15)
+        if not seg_words:
+            continue
+        last_end_ts = max(last_end_ts, seg_words[-1].end)
+        all_words.extend(seg_words)
 
         n_w = len(seg_words)
         if n_w <= 11:
@@ -376,6 +601,8 @@ def build_lyrics_document(
     ingested: IngestedTrack,
     *,
     enable_karaoke: bool = True,
+    language_mode: str = "vi",
+    auto_fetch_online_lyrics: bool = True,
     use_cache: bool = True,
     profile: DeviceProfile | None = None,
     progress_cb: ProgressFn | None = None,
@@ -399,7 +626,11 @@ def build_lyrics_document(
         doc.duration_sec = ingested.duration_sec
         return doc
 
-    cache_path = _lyrics_cache_file(ingested)
+    cache_path = _lyrics_cache_file(
+        ingested,
+        language_mode=language_mode,
+        auto_fetch_online_lyrics=auto_fetch_online_lyrics,
+    )
     if use_cache and cache_path.is_file():
         try:
             cached = LyricsDocument.load(cache_path)
@@ -413,57 +644,94 @@ def build_lyrics_document(
             pass
 
     ensure_gpu_dll_paths()
-    whisper_dir = best_installed_whisper_model_dir()
 
-    # 1. Try stable-ts forced alignment if raw lyrics text + stable_whisper are installed
-    if ingested.raw_lyrics_text:
+    # 0. Auto-lookup official lyrics from LRCLIB when user didn't paste manual lyrics
+    effective_raw_lyrics = ingested.raw_lyrics_text.strip()
+    fetched_from_online = False
+    if not effective_raw_lyrics and auto_fetch_online_lyrics:
+        if progress_cb:
+            progress_cb(15, "Đang tự động tra lời gốc chuẩn trên kho LRCLIB...")
+        online_match = fetch_online_lyrics(
+            title=ingested.title,
+            artist=ingested.artist,
+            filename_stem=ingested.audio_path.stem,
+        )
+        if online_match is not None:
+            # If original track duration matches synced LRC closely (within 3.5s), use synced LRC directly
+            dur_close = (
+                online_match.synced_lyrics
+                and online_match.duration_sec > 10.0
+                and ingested.duration_sec > 10.0
+                and abs(online_match.duration_sec - ingested.duration_sec) <= 3.5
+            )
+            if dur_close:
+                parsed_lrc = parse_lrc_text(
+                    online_match.synced_lyrics,
+                    title=ingested.title,
+                    artist=ingested.artist,
+                    remix_tag=ingested.remix_tag,
+                    duration_sec=ingested.duration_sec,
+                )
+                if parsed_lrc is not None and parsed_lrc.blocks:
+                    parsed_lrc.save(cache_path)
+                    return parsed_lrc
+            if online_match.plain_lyrics:
+                effective_raw_lyrics = online_match.plain_lyrics
+                fetched_from_online = True
+                print(f"[OnlineLyrics] Matched LRCLIB: '{online_match.track_name}' - {online_match.artist_name}")
+
+    prefer_vi = language_mode == "vi" or (
+        language_mode == "auto"
+        and bool(_VI_DIACRITIC_RE.search(f"{ingested.title} {ingested.artist} {effective_raw_lyrics}"))
+    )
+    whisper_dir = best_installed_whisper_model_dir(prefer_vietnamese=prefer_vi)
+    lang_hint = "vi" if prefer_vi else ("en" if language_mode == "en" else None)
+
+    # 1. Forced Alignment with stable-ts + PhoWhisper / Faster-Whisper when lyrics text is available (manual or LRCLIB)
+    if effective_raw_lyrics and whisper_dir is not None:
         try:
-            import stable_whisper  # type: ignore
-
             if progress_cb:
-                progress_cb(20, "Đang tách giọng hát để căn khớp lời chính xác...")
+                progress_cb(22, "Đang tách giọng hát để căn khớp 100% lời gốc...")
             vocals = separate_vocals_if_available(ingested.audio_path, profile=prof)
             if progress_cb:
-                progress_cb(45, "Đang căn mốc từng chữ bằng Stable-TS Forced Alignment...")
-            st_model = stable_whisper.load_model("base")
-            aligned = st_model.align(str(vocals), ingested.raw_lyrics_text)
-            ref_lines = [ln.strip().upper() for ln in ingested.raw_lyrics_text.splitlines() if ln.strip()]
-            aligned_words: list[WordTiming] = []
-            for seg in aligned.segments:
-                for w in seg.words:
-                    tok = str(w.word or "").strip().upper()
-                    if tok:
-                        aligned_words.append(WordTiming(text=tok, start=float(w.start), end=float(w.end)))
-            del st_model
-            if aligned_words:
-                lines = _match_reference_lines_to_asr_words(ref_lines, aligned_words, ingested.duration_sec)
-                blocks = group_lines_into_blocks(lines, lines_per_block=4, duration_sec=ingested.duration_sec)
+                src_lbl = "LRCLIB + " if fetched_from_online else ""
+                progress_cb(48, f"Đang căn khớp từng từ ({src_lbl}{whisper_dir.name} + Stable-TS GPU)...")
+            aligned_lines = _run_stable_ts_forced_align(
+                vocals,
+                effective_raw_lyrics,
+                whisper_dir,
+                prof,
+                language=lang_hint or "vi",
+                duration_sec=ingested.duration_sec,
+                auto_trim_unsung_lines=fetched_from_online,
+            )
+            if aligned_lines:
+                blocks = group_lines_into_blocks(aligned_lines, lines_per_block=4, duration_sec=ingested.duration_sec)
                 doc = LyricsDocument(
                     title=ingested.title,
                     artist=ingested.artist,
                     remix_tag=ingested.remix_tag,
                     duration_sec=ingested.duration_sec,
-                    intro_end_sec=max(0.0, lines[0].start_sec - 0.35),
+                    intro_end_sec=max(0.0, aligned_lines[0].start_sec - 0.35),
                     is_instrumental=False,
                     blocks=blocks,
                 )
                 doc.save(cache_path)
                 return doc
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f"[LyricsAligner] Stable-TS Forced Alignment fallback: {exc}")
 
-    # 2. Faster-Whisper GPU/CPU word-level transcription
+    # 2. Offline auto-transcribe fallback (with Silero VAD to reject instrumental intros/outros)
     if whisper_dir is not None:
         try:
             if progress_cb:
-                progress_cb(22, "Đang lọc giọng hát khỏi nhạc nền Remix...")
+                progress_cb(22, "Đang tách giọng hát khỏi nhạc nền Remix...")
             vocals = separate_vocals_if_available(ingested.audio_path, profile=prof)
             if progress_cb:
-                progress_cb(48, "AI đang nhận diện lời bài hát & căn mốc Karaoke từng từ...")
-            lang_hint = "vi" if _VI_DIACRITIC_RE.search(f"{ingested.title} {ingested.artist}") else None
+                progress_cb(48, f"AI ({whisper_dir.name}) đang nhận diện lời & căn mốc Karaoke từng từ...")
             asr_lines, asr_words = _run_faster_whisper_words(vocals, whisper_dir, prof, language_hint=lang_hint)
-            if ingested.raw_lyrics_text and asr_words:
-                ref_lines = [ln.strip().upper() for ln in ingested.raw_lyrics_text.splitlines() if ln.strip()]
+            if effective_raw_lyrics and asr_words:
+                ref_lines = [ln.strip().upper() for ln in effective_raw_lyrics.splitlines() if ln.strip()]
                 matched = _match_reference_lines_to_asr_words(ref_lines, asr_words, ingested.duration_sec)
                 blocks = group_lines_into_blocks(matched, lines_per_block=4, duration_sec=ingested.duration_sec)
                 doc = LyricsDocument(
@@ -493,9 +761,9 @@ def build_lyrics_document(
         except Exception as exc:
             print(f"[LyricsAligner] Faster-Whisper error: {exc}")
 
-    if ingested.raw_lyrics_text:
+    if effective_raw_lyrics:
         return _align_plain_text_by_energy(
-            ingested.raw_lyrics_text,
+            effective_raw_lyrics,
             ingested.audio_path,
             title=ingested.title,
             artist=ingested.artist,

@@ -169,25 +169,45 @@ def synthesize_even_word_timings(text: str, start_sec: float, end_sec: float) ->
     return words
 
 
-def group_lines_into_blocks(lines: list[LyricLine], lines_per_block: int = 4, duration_sec: float = 0.0) -> list[LyricBlock]:
+def group_lines_into_blocks(
+    lines: list[LyricLine],
+    lines_per_block: int = 4,
+    duration_sec: float = 0.0,
+    break_gap_sec: float = 3.2,
+) -> list[LyricBlock]:
     clean_lines = [ln for ln in lines if ln.text.strip()]
     if not clean_lines:
         return []
+
+    # Split into chunks of up to lines_per_block, breaking early on instrumental gaps > break_gap_sec
+    chunks: list[list[LyricLine]] = []
+    cur: list[LyricLine] = []
+    for ln in clean_lines:
+        if cur and (len(cur) >= lines_per_block or (ln.start_sec - cur[-1].end_sec) > break_gap_sec):
+            chunks.append(cur)
+            cur = [ln]
+        else:
+            cur.append(ln)
+    if cur:
+        chunks.append(cur)
+
     blocks: list[LyricBlock] = []
-    for idx in range(0, len(clean_lines), lines_per_block):
-        chunk = clean_lines[idx : idx + lines_per_block]
+    for idx, chunk in enumerate(chunks):
         start_s = chunk[0].start_sec
-        next_block_start = (
-            clean_lines[idx + lines_per_block].start_sec
-            if idx + lines_per_block < len(clean_lines)
-            else (max(chunk[-1].end_sec + 2.0, duration_sec) if duration_sec > 0 else chunk[-1].end_sec + 2.5)
-        )
-        end_s = min(next_block_start, chunk[-1].end_sec + 2.5)
+        if idx + 1 < len(chunks):
+            next_start = chunks[idx + 1][0].start_sec
+            # Hide cleanly during long instrumental breaks; transition smoothly on normal phrasing
+            end_s = min(next_start - 0.08, chunk[-1].end_sec + 0.75)
+        else:
+            # Auto-hide 0.75s after the final sung word finishes (never linger through instrumental outro!)
+            end_s = chunk[-1].end_sec + 0.75
+            if duration_sec > 0:
+                end_s = min(duration_sec, end_s)
         end_s = max(chunk[-1].end_sec + 0.15, end_s)
         blocks.append(
             LyricBlock(
-                block_index=len(blocks),
-                start_sec=max(0.0, start_s - 0.2),
+                block_index=idx,
+                start_sec=max(0.0, start_s - 0.18),
                 end_sec=end_s,
                 lines=chunk,
             )

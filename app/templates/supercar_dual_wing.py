@@ -104,12 +104,19 @@ class SupercarDualWingTemplate(VisualizerTemplate):
         canvas = ctx["bg"].copy()
         draw_bokeh_particles(canvas, time_sec, bass, count=56)
 
-        # Slide transition from center (0.50 * W) to left stage (0.265 * W) near intro_end_sec
+        # Slide transition from center (0.50 * W) to left stage (0.268 * W) near intro_end_sec,
+        # and slide smoothly back to center after all lyrics finish (outro)
         if lyrics.is_instrumental or not lyrics.blocks:
             slide_t = 0.0
         else:
             slide_start = max(0.0, lyrics.intro_end_sec - 0.45)
-            slide_t = ease_in_out_cubic((time_sec - slide_start) / 0.85)
+            enter_t = ease_in_out_cubic((time_sec - slide_start) / 0.85)
+            outro_start = lyrics.blocks[-1].end_sec + 0.45
+            if time_sec > outro_start:
+                return_t = 1.0 - ease_in_out_cubic((time_sec - outro_start) / 0.95)
+                slide_t = min(enter_t, return_t)
+            else:
+                slide_t = enter_t
 
         center_cx = w * 0.50
         left_cx = w * 0.268

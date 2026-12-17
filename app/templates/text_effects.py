@@ -59,6 +59,7 @@ class TextStyleConfig:
     position_preset: str = "template_default"
     offset_x_pct: float = 0.0  # -50.0 .. +50.0 (% of canvas width)
     offset_y_pct: float = 0.0  # -50.0 .. +50.0 (% of canvas height)
+    sync_offset_ms: int = 0    # -1500 .. +1500 ms (- = lyrics earlier, + = lyrics later)
 
 
 def resolve_lyrics_placement(
@@ -145,8 +146,10 @@ def render_styled_lyrics_block(
     style: TextStyleConfig | None = None,
 ) -> None:
     cfg = style or TextStyleConfig()
-    enter_progress = ease_out_cubic((time_sec - max(0.0, block.start_sec - 0.25)) / 0.36)
-    if enter_progress <= 0.01:
+    enter_progress = ease_out_cubic((time_sec - max(0.0, block.start_sec - 0.25)) / 0.35)
+    exit_progress = ease_out_cubic((block.end_sec + 0.30 - time_sec) / 0.35) if time_sec > block.end_sec - 0.05 else 1.0
+    vis_progress = min(enter_progress, exit_progress)
+    if vis_progress <= 0.01:
         return
 
     x_left, y_top, max_width, center_align = resolve_lyrics_placement(
@@ -162,13 +165,13 @@ def render_styled_lyrics_block(
     preferred_font_size = max(12, int(round(base_preferred_font_size * scale)))
     line_gap = max(18, int(round(base_line_gap * max(0.75, scale * 0.96))))
     stroke_w = max(0, int(cfg.stroke_width))
-    stroke_col = (8, 12, 22, int(205 * enter_progress))
+    stroke_col = (8, 12, 22, int(205 * vis_progress))
 
     slide_offset = int((1.0 - enter_progress) * max(24, int(max_width * 0.07)))
     act_r, act_g, act_b = cfg.active_color
     inact_r, inact_g, inact_b = cfg.inactive_color
-    dim_alpha = int(125 * enter_progress)
-    lit_alpha = int(255 * enter_progress)
+    dim_alpha = int(125 * vis_progress)
+    lit_alpha = int(255 * vis_progress)
 
     w_canvas, h_canvas = canvas.size
     effect = cfg.effect_id

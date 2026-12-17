@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 from pathlib import Path
+import shutil
 import subprocess
+import sys
 
 import librosa
 import numpy as np
@@ -66,14 +68,72 @@ def _select_ort_providers(profile: DeviceProfile) -> list[str]:
     return preferred or ["CPUExecutionProvider"]
 
 
+def _separate_with_demucs(src: Path, out_vocals: Path) -> bool:
+    """Run Demucs htdemucs two-stems=vocals for studio-clean vocal isolation."""
+    work_dir = Path(temp_path("demucs_work"))
+    work_dir.mkdir(parents=True, exist_ok=True)
+    safe_wav = work_dir / f"in_{src.stat().st_size}.wav"
+    ffmpeg = find_ffmpeg()
+    try:
+        if ffmpeg:
+            subprocess.run(
+                [ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-i", str(src), "-vn", "-ac", "2", "-ar", "44100", str(safe_wav)],
+                check=True,
+                capture_output=True,
+                **subprocess_hidden_kwargs(),
+            )
+        else:
+            cmix = _decode_stereo_44k(src)
+            sf.write(str(safe_wav), cmix.T, SR)
+
+        cmd = [
+            sys.executable,
+            "-m",
+            "demucs",
+            "--two-stems=vocals",
+            "-n",
+            "htdemucs",
+            "-o",
+            str(work_dir),
+            str(safe_wav),
+        ]
+        proc = subprocess.run(cmd, capture_output=True, **subprocess_hidden_kwargs())
+        produced = work_dir / "htdemucs" / safe_wav.stem / "vocals.wav"
+        if proc.returncode == 0 and produced.is_file() and produced.stat().st_size > 40_000:
+            shutil.move(str(produced), str(out_vocals))
+            return True
+    except Exception as exc:
+        print(f"[VocalSeparator] Demucs fallback to UVR: {exc}")
+    finally:
+        try:
+            if safe_wav.is_file():
+                safe_wav.unlink()
+        except Exception:
+            pass
+    return False
+
+
 def separate_vocals_if_available(
     audio_path: str | Path,
     *,
     profile: DeviceProfile | None = None,
 ) -> Path:
-    """Return isolated vocals WAV path using overlap-trimmed UVR-MDX-NET, or original audio_path if unavailable."""
+    """Return isolated vocals WAV path (preferring studio Demucs htdemucs, fallback to UVR-MDX-NET)."""
     src = Path(audio_path).resolve()
     prof = profile or detect_device_profile()
+    # Avoid re-separating an already separated vocals temp file
+    if src.name.startswith(("vocals_demucs_", "vocals_v3_")):
+        return src
+
+    st = src.stat()
+
+    # 1. Prefer studio-grade Demucs htdemucs when installed (eliminates intro synth & guitar solo bleed)
+    if is_resource_installed("addon:vocal-demucs"):
+        demucs_out = Path(temp_path(f"vocals_demucs_{src.stem}_{st.st_size}.wav"))
+        if demucs_out.is_file() and demucs_out.stat().st_size > 40_000:
+            return demucs_out
+        if _separate_with_demucs(src, demucs_out):
+            return demucs_out
 
     if not is_resource_installed("addon:vocal-uvr"):
         return src
@@ -84,7 +144,6 @@ def separate_vocals_if_available(
     except Exception:
         return src
 
-    st = src.stat()
     out_vocals = Path(temp_path(f"vocals_v3_{src.stem}_{st.st_size}.wav"))
     if out_vocals.is_file() and out_vocals.stat().st_size > 40_000:
         return out_vocals

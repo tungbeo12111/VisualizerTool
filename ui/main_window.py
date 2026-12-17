@@ -173,16 +173,28 @@ class PreviewLyricsWorker(QThread):
     progress = Signal(int, str)
     finished_lyrics = Signal(str, object)
 
-    def __init__(self, track_key: str, ingested: IngestedTrack, parent=None):
+    def __init__(
+        self,
+        track_key: str,
+        ingested: IngestedTrack,
+        *,
+        language_mode: str = "vi",
+        auto_fetch_online_lyrics: bool = True,
+        parent=None,
+    ):
         super().__init__(parent)
         self.track_key = track_key
         self.ingested = ingested
+        self.language_mode = language_mode
+        self.auto_fetch_online_lyrics = auto_fetch_online_lyrics
 
     def run(self) -> None:
         try:
             doc = build_lyrics_document(
                 self.ingested,
                 enable_karaoke=True,
+                language_mode=self.language_mode,
+                auto_fetch_online_lyrics=self.auto_fetch_online_lyrics,
                 progress_cb=lambda p, m: self.progress.emit(p, m),
             )
             self.finished_lyrics.emit(self.track_key, doc)
@@ -210,6 +222,8 @@ class QueueRenderWorker(QThread):
         custom_lyrics: str,
         cached_single_lyrics: LyricsDocument | None,
         enable_karaoke: bool,
+        language_mode: str = "vi",
+        auto_fetch_online_lyrics: bool = True,
         parent=None,
     ):
         super().__init__(parent)
@@ -224,6 +238,8 @@ class QueueRenderWorker(QThread):
         self.custom_lyrics = custom_lyrics
         self.cached_single_lyrics = cached_single_lyrics
         self.enable_karaoke = enable_karaoke
+        self.language_mode = language_mode
+        self.auto_fetch_online_lyrics = auto_fetch_online_lyrics
         self.cancel_event = threading.Event()
 
     def cancel(self) -> None:
@@ -261,6 +277,8 @@ class QueueRenderWorker(QThread):
                     custom_lyrics_text=(self.custom_lyrics if single else ""),
                     existing_lyrics_doc=reuse_doc,
                     enable_karaoke=self.enable_karaoke,
+                    language_mode=self.language_mode,
+                    auto_fetch_online_lyrics=self.auto_fetch_online_lyrics,
                     progress_cb=_cb,
                 )
                 out_file = Path(output_path(f"{apath.stem}_{self.template_id}.mp4"))
@@ -411,6 +429,26 @@ class VisualizerMainWindow(QMainWindow):
         dz_lay.addWidget(btn_pick_audio)
         self.drop_zone.files_dropped.connect(self._set_audio_files)
         s1_lay.addWidget(self.drop_zone)
+
+        lang_row = QHBoxLayout()
+        lang_row.addWidget(QLabel("Ngôn ngữ AI:", step1_card))
+        self.combo_lang = QComboBox(step1_card)
+        self.combo_lang.addItem("🇻🇳 Tiếng Việt (VinAI PhoWhisper — Khuyên dùng)", "vi")
+        self.combo_lang.addItem("🌐 Tự động (Đa ngôn ngữ)", "auto")
+        self.combo_lang.addItem("🇬🇧 Tiếng Anh (Whisper Large-v3-Turbo)", "en")
+        self.combo_lang.currentIndexChanged.connect(lambda _: self._reload_track_with_overrides())
+        lang_row.addWidget(self.combo_lang, 1)
+
+        btn_quick_lyrics = QPushButton("📝 Dán lời gốc (Khớp 100%)", step1_card)
+        btn_quick_lyrics.setToolTip("Dán lời bài hát chuẩn để AI căn khớp chính xác từng chữ 100% bằng Stable-TS GPU")
+        btn_quick_lyrics.clicked.connect(self._open_lyrics_editor)
+        lang_row.addWidget(btn_quick_lyrics)
+        s1_lay.addLayout(lang_row)
+
+        self.chk_online_lyrics = QCheckBox("🌐 Tự động tra lời gốc chuẩn (LRCLIB) rồi căn khớp GPU (Khuyên bật)", step1_card)
+        self.chk_online_lyrics.setChecked(True)
+        self.chk_online_lyrics.toggled.connect(lambda _: self._reload_track_with_overrides())
+        s1_lay.addWidget(self.chk_online_lyrics)
 
         self.lbl_lyrics_status = QLabel("🎙️ Trạng thái lời bài hát: Đang chờ chọn nhạc", step1_card)
         self.lbl_lyrics_status.setWordWrap(True)
@@ -573,7 +611,25 @@ class VisualizerMainWindow(QMainWindow):
         self.spin_pos_y.valueChanged.connect(lambda _: self._apply_live_text_style())
         s3_lay.addLayout(xy_row)
 
-        drag_tip = QLabel("💡 Mẹo: Bạn có thể giữ chuột trái kéo trực tiếp trên màn hình Xem trước bên phải để di chuyển vị trí Text.", step3_card)
+        sync_row = QHBoxLayout()
+        sync_row.addWidget(QLabel("Khớp nhịp (ms):", step3_card))
+        self.slider_sync_ms = QSlider(Qt.Horizontal, step3_card)
+        self.slider_sync_ms.setRange(-1500, 1500)
+        self.slider_sync_ms.setSingleStep(50)
+        self.slider_sync_ms.setValue(0)
+        sync_row.addWidget(self.slider_sync_ms, 1)
+        self.spin_sync_ms = QSpinBox(step3_card)
+        self.spin_sync_ms.setRange(-1500, 1500)
+        self.spin_sync_ms.setSingleStep(50)
+        self.spin_sync_ms.setSuffix(" ms")
+        self.spin_sync_ms.setToolTip("Âm (-ms) = Lời hiện sớm hơn | Dương (+ms) = Lời hiện trễ hơn")
+        sync_row.addWidget(self.spin_sync_ms)
+        self.slider_sync_ms.valueChanged.connect(self.spin_sync_ms.setValue)
+        self.spin_sync_ms.valueChanged.connect(self.slider_sync_ms.setValue)
+        self.spin_sync_ms.valueChanged.connect(lambda _: self._apply_live_text_style())
+        s3_lay.addLayout(sync_row)
+
+        drag_tip = QLabel("💡 Mẹo: Kéo chuột trên khung Xem trước để đặt vị trí Text; chỉnh 'Khớp nhịp (ms)' nếu muốn chữ chạy sớm/trễ hơn nhạc.", step3_card)
         drag_tip.setWordWrap(True)
         drag_tip.setStyleSheet("color: #8ab0d8; font-size: 11px;")
         s3_lay.addWidget(drag_tip)
@@ -702,6 +758,7 @@ class VisualizerMainWindow(QMainWindow):
             position_preset=str(self.combo_pos.currentData() or "template_default"),
             offset_x_pct=float(self.spin_pos_x.value()),
             offset_y_pct=float(self.spin_pos_y.value()),
+            sync_offset_ms=int(self.spin_sync_ms.value()),
         )
 
     def _refresh_color_buttons(self) -> None:
@@ -841,6 +898,13 @@ class VisualizerMainWindow(QMainWindow):
         self.txt_lyrics.clear()
         self._reload_track_with_overrides()
 
+    def _open_lyrics_editor(self) -> None:
+        self.btn_toggle_adv.setChecked(True)
+        self.txt_lyrics.setFocus()
+
+    def _selected_language_mode(self) -> str:
+        return str(self.combo_lang.currentData() or "vi")
+
     def _reload_track_with_overrides(self) -> None:
         if not self.audio_queue:
             return
@@ -848,7 +912,9 @@ class VisualizerMainWindow(QMainWindow):
             audio_p = self.audio_queue[0]
             theme = get_theme(self._selected_theme_id())
             custom_txt = self.txt_lyrics.toPlainText().strip()
-            track_key = f"{audio_p}|{custom_txt}"
+            lang_mode = self._selected_language_mode()
+            online_on = self.chk_online_lyrics.isChecked()
+            track_key = f"{audio_p}|{lang_mode}|{int(online_on)}|{custom_txt}"
 
             ingested = ingest_audio_track(
                 audio_p,
@@ -888,7 +954,13 @@ class VisualizerMainWindow(QMainWindow):
             self.lbl_preview.setText(f"Không thể nạp file nhạc:\n{exc}")
 
     def _start_background_lyrics(self, track_key: str, ingested: IngestedTrack) -> None:
-        self.lyrics_worker = PreviewLyricsWorker(track_key, ingested, self)
+        self.lyrics_worker = PreviewLyricsWorker(
+            track_key,
+            ingested,
+            language_mode=self._selected_language_mode(),
+            auto_fetch_online_lyrics=self.chk_online_lyrics.isChecked(),
+            parent=self,
+        )
         self.lyrics_worker.progress.connect(self._on_bg_lyrics_progress)
         self.lyrics_worker.finished_lyrics.connect(self._on_bg_lyrics_done)
         self.lyrics_worker.start()
@@ -1027,6 +1099,8 @@ class VisualizerMainWindow(QMainWindow):
             custom_lyrics=self.txt_lyrics.toPlainText().strip(),
             cached_single_lyrics=self._cached_real_lyrics,
             enable_karaoke=self.chk_karaoke.isChecked(),
+            language_mode=self._selected_language_mode(),
+            auto_fetch_online_lyrics=self.chk_online_lyrics.isChecked(),
             parent=self,
         )
         self.render_worker.progress.connect(self._on_render_progress)

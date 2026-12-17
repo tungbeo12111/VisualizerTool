@@ -354,16 +354,18 @@ def draw_dual_wing_spectrum(
 
 
 def find_active_block(lyrics: LyricsDocument, time_sec: float) -> tuple[LyricBlock | None, bool]:
-    """Return (active_or_upcoming_block, has_more_blocks_after)."""
+    """Return (active_block, has_more_blocks_after) ONLY while singing is active; None during breaks/outro."""
     if lyrics.is_instrumental or not lyrics.blocks:
         return None, False
     for idx, blk in enumerate(lyrics.blocks):
         next_start = lyrics.blocks[idx + 1].start_sec if idx + 1 < len(lyrics.blocks) else float("inf")
-        if time_sec < next_start:
-            if time_sec >= max(0.0, blk.start_sec - 0.45):
-                return blk, (idx + 1 < len(lyrics.blocks))
+        visible_end = min(next_start - 0.04, blk.end_sec + 0.30)
+        if time_sec <= visible_end:
+            if time_sec >= max(0.0, blk.start_sec - 0.25):
+                has_immediate_next = (idx + 1 < len(lyrics.blocks)) and ((next_start - blk.end_sec) <= 3.0)
+                return blk, has_immediate_next
             return None, False
-    return lyrics.blocks[-1], False
+    return None, False
 
 
 def compute_line_wipe_px(line: LyricLine, font: ImageFont.FreeTypeFont, time_sec: float) -> float:
@@ -406,12 +408,14 @@ def draw_karaoke_block_4lines(
     center_align: bool = False,
 ) -> None:
     """Draw 4-line sliding karaoke block with auto-fit width and word-level bright wipe."""
-    enter_progress = ease_out_cubic((time_sec - max(0.0, block.start_sec - 0.25)) / 0.38)
-    if enter_progress <= 0.01:
+    enter_progress = ease_out_cubic((time_sec - max(0.0, block.start_sec - 0.25)) / 0.35)
+    exit_progress = ease_out_cubic((block.end_sec + 0.30 - time_sec) / 0.35) if time_sec > block.end_sec - 0.05 else 1.0
+    vis_progress = min(enter_progress, exit_progress)
+    if vis_progress <= 0.01:
         return
 
     slide_offset = int((1.0 - enter_progress) * max(28, int(max_width * 0.08)))
-    alpha_scale = enter_progress
+    alpha_scale = vis_progress
 
     w_canvas, h_canvas = canvas.size
     dim_layer = Image.new("RGBA", (w_canvas, h_canvas), (0, 0, 0, 0))

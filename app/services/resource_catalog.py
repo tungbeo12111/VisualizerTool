@@ -36,6 +36,9 @@ GOOGLE_FONTS_URLS = {
 }
 
 WHISPER_REPOS = {
+    "addon:lyrics-phowhisper-large": ("mad1999/pho-whisper-large-ct2", "phowhisper-large"),
+    "addon:lyrics-phowhisper-medium": ("mad1999/pho-whisper-medium-ct2", "phowhisper-medium"),
+    "addon:lyrics-phowhisper-small": ("mad1999/pho-whisper-small-ct2", "phowhisper-small"),
     "addon:lyrics-small": ("Systran/faster-whisper-small", "small"),
     "addon:lyrics-medium": ("Systran/faster-whisper-medium", "medium"),
     "addon:lyrics-turbo": ("deepdml/faster-whisper-large-v3-turbo-ct2", "large-v3-turbo"),
@@ -134,6 +137,33 @@ RESOURCE_SPECS: tuple[ResourceSpec, ...] = (
         required_for_base=False,
         target_devices_vi="iGPU mạnh / GPU tầm trung 4–6 GB VRAM",
         description_vi="Độ chính xác nhận diện lời bài hát tiếng Việt & tiếng Anh cao, cân bằng tốt giữa tốc độ và dung lượng.",
+    ),
+    ResourceSpec(
+        id="addon:lyrics-phowhisper-large",
+        name_vi="🇻🇳 AI Chuẩn Tiếng Việt Cao Cấp — VinAI PhoWhisper Large (Khuyên Dùng)",
+        category="audio_ai",
+        size_label="~3.0 GB",
+        required_for_base=False,
+        target_devices_vi="GPU NVIDIA >= 6 GB VRAM (RTX 3060 / 4060 / 5060+)",
+        description_vi="Mô hình chuyên biệt Tiếng Việt của VinAI (844 giờ dữ liệu sạch): chuẩn dấu thanh Tiếng Việt, không bị lỗi ảo giác YouTube ở đoạn điệp khúc và căn khớp từng từ cực chuẩn.",
+    ),
+    ResourceSpec(
+        id="addon:lyrics-phowhisper-medium",
+        name_vi="🇻🇳 AI Chuẩn Tiếng Việt Cân Bằng — VinAI PhoWhisper Medium",
+        category="audio_ai",
+        size_label="~1.5 GB",
+        required_for_base=False,
+        target_devices_vi="GPU 4–6 GB VRAM hoặc CPU mạnh",
+        description_vi="Bản VinAI PhoWhisper tầm trung chuyên Tiếng Việt, cân bằng giữa độ chính xác dấu thanh và dung lượng VRAM.",
+    ),
+    ResourceSpec(
+        id="addon:lyrics-phowhisper-small",
+        name_vi="🇻🇳 AI Chuẩn Tiếng Việt Nhẹ — VinAI PhoWhisper Small",
+        category="audio_ai",
+        size_label="~480 MB",
+        required_for_base=False,
+        target_devices_vi="Máy yếu CPU / Laptop văn phòng / VRAM <= 4 GB",
+        description_vi="Bản VinAI PhoWhisper siêu nhẹ chạy mượt trên CPU/RAM thấp mà vẫn tối ưu riêng cho Tiếng Việt.",
     ),
     ResourceSpec(
         id="addon:lyrics-turbo",
@@ -236,8 +266,26 @@ def missing_core_resources() -> list[ResourceSpec]:
     return [spec for spec in RESOURCE_SPECS if spec.required_for_base and not is_resource_installed(spec.id)]
 
 
-def best_installed_whisper_model_dir() -> Path | None:
-    for rid in ("addon:lyrics-turbo", "addon:lyrics-medium", "addon:lyrics-small"):
+def best_installed_whisper_model_dir(*, prefer_vietnamese: bool = True) -> Path | None:
+    if prefer_vietnamese:
+        order = (
+            "addon:lyrics-phowhisper-large",
+            "addon:lyrics-phowhisper-medium",
+            "addon:lyrics-phowhisper-small",
+            "addon:lyrics-turbo",
+            "addon:lyrics-medium",
+            "addon:lyrics-small",
+        )
+    else:
+        order = (
+            "addon:lyrics-turbo",
+            "addon:lyrics-medium",
+            "addon:lyrics-small",
+            "addon:lyrics-phowhisper-large",
+            "addon:lyrics-phowhisper-medium",
+            "addon:lyrics-phowhisper-small",
+        )
+    for rid in order:
         if is_resource_installed(rid):
             _, folder_name = WHISPER_REPOS[rid]
             return Path(models_path("whisper", folder_name))

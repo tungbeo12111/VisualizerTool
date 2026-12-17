@@ -1,6 +1,7 @@
 """End-to-end zero-config render pipeline: Ingest -> Lyrics/Spectrum -> Multi-threaded FFmpeg Pipe."""
 from __future__ import annotations
 
+import copy
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
@@ -37,10 +38,17 @@ class PreparedRenderSession:
     fps: int
     profile: DeviceProfile
     template_ctx: dict
+    base_lyrics: LyricsDocument | None = None
 
     def set_text_style(self, style: TextStyleConfig) -> None:
         self.text_style = style
         self.template_ctx["text_style"] = style
+        if self.base_lyrics is not None:
+            shifted = copy.deepcopy(self.base_lyrics)
+            if style.sync_offset_ms:
+                shifted.shift_all(style.sync_offset_ms / 1000.0)
+            self.lyrics = shifted
+            self.template_ctx["lyrics"] = shifted
 
 
 def resolve_resolution_for_device(template_id: str, profile: DeviceProfile, resolution_override: str = "") -> tuple[int, int]:
@@ -71,6 +79,8 @@ def prepare_session(
     existing_lyrics_doc: LyricsDocument | None = None,
     existing_spectrum: AudioSpectrumData | None = None,
     enable_karaoke: bool = True,
+    language_mode: str = "vi",
+    auto_fetch_online_lyrics: bool = True,
     fps: int = 0,
     resolution: str = "",
     max_duration_sec: float | None = None,
@@ -111,11 +121,13 @@ def prepare_session(
         )
 
     if existing_lyrics_doc is not None:
-        lyrics = existing_lyrics_doc
+        base_lyrics = existing_lyrics_doc
     else:
-        lyrics = build_lyrics_document(
+        base_lyrics = build_lyrics_document(
             ingested,
             enable_karaoke=enable_karaoke,
+            language_mode=language_mode,
+            auto_fetch_online_lyrics=auto_fetch_online_lyrics,
             profile=prof,
             progress_cb=progress_cb,
         )
@@ -124,6 +136,9 @@ def prepare_session(
         progress_cb(68, f"Đang dựng lớp nền & hiệu ứng mẫu '{tmpl.display_name_vi}'...")
 
     style_cfg = text_style or TextStyleConfig()
+    lyrics = copy.deepcopy(base_lyrics)
+    if style_cfg.sync_offset_ms:
+        lyrics.shift_all(style_cfg.sync_offset_ms / 1000.0)
     cover_img = Image.open(ingested.cover_image_path).convert("RGB")
     ctx = tmpl.prepare(
         width=width,
@@ -147,6 +162,7 @@ def prepare_session(
         fps=target_fps,
         profile=prof,
         template_ctx=ctx,
+        base_lyrics=base_lyrics,
     )
 
 
